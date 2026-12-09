@@ -1,6 +1,6 @@
 -- SundayCircle initial database foundation
 -- Apply in Supabase SQL Editor. All user-owned data is protected by RLS.
-create extension if not exists pgcrypto;
+create extension if not exists pgcrypto with schema extensions;
 
 create type public.circle_role as enum ('owner', 'admin', 'member');
 create type public.memory_visibility as enum ('circle', 'private');
@@ -137,8 +137,16 @@ alter table public.memory_comments enable row level security;
 alter table public.memory_reactions enable row level security;
 alter table public.circle_invites enable row level security;
 
-create policy "profiles_select_authenticated" on public.profiles
-for select to authenticated using (true);
+create policy "profiles_select_self_or_circle_members" on public.profiles
+for select to authenticated using (
+  id = (select auth.uid())
+  or exists (
+    select 1
+    from public.circle_members viewer
+    join public.circle_members target on target.circle_id = viewer.circle_id
+    where viewer.user_id = (select auth.uid()) and target.user_id = profiles.id
+  )
+);
 create policy "profiles_insert_self" on public.profiles
 for insert to authenticated with check (id = (select auth.uid()));
 create policy "profiles_update_self" on public.profiles
@@ -190,11 +198,24 @@ for delete to authenticated using (
   or public.has_circle_role(circle_id, array['owner','admin']::public.circle_role[])
 );
 
-create policy "media_select_circle" on public.memory_media
-for select to authenticated using (public.is_circle_member(circle_id));
-create policy "media_insert_member" on public.memory_media
+create policy "media_select_visible_memory" on public.memory_media
+for select to authenticated using (
+  public.is_circle_member(circle_id)
+  and exists (
+    select 1 from public.memories m
+    where m.id = memory_id and m.circle_id = memory_media.circle_id
+      and (m.visibility = 'circle' or m.author_id = (select auth.uid()))
+  )
+);
+create policy "media_insert_own_memory" on public.memory_media
 for insert to authenticated with check (
-  uploaded_by = (select auth.uid()) and public.is_circle_member(circle_id)
+  uploaded_by = (select auth.uid())
+  and public.is_circle_member(circle_id)
+  and exists (
+    select 1 from public.memories m
+    where m.id = memory_id and m.circle_id = memory_media.circle_id
+      and m.author_id = (select auth.uid())
+  )
 );
 create policy "media_delete_uploader_or_admin" on public.memory_media
 for delete to authenticated using (
@@ -304,9 +325,9 @@ begin
   if valid_days < 1 or valid_days > 30 or allowed_uses < 1 or allowed_uses > 25 then
     raise exception 'Invalid invite settings';
   end if;
-  raw_token := encode(gen_random_bytes(32), 'hex');
+  raw_token := encode(extensions.gen_random_bytes(32), 'hex');
   insert into public.circle_invites (circle_id, created_by, token_hash, expires_at, max_uses)
-  values (target_circle, auth.uid(), encode(digest(raw_token, 'sha256'), 'hex'),
+  values (target_circle, auth.uid(), encode(extensions.digest(raw_token, 'sha256'), 'hex'),
     now() + make_interval(days => valid_days), allowed_uses);
   return raw_token;
 end;
