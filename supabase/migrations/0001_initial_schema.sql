@@ -246,3 +246,106 @@ create policy "invites_delete_admin" on public.circle_invites
 for delete to authenticated using (public.has_circle_role(circle_id, array['owner','admin']::public.circle_role[]));
 
 -- No public/anonymous access policies are created. Keep service-role keys server-side only.
+
+
+-- Bootstrap helpers: the first circle owner and invitation flow must be atomic.
+create or replace function public.handle_new_user()
+returns trigger language plpgsql security definer
+set search_path = ''
+as $$
+begin
+  insert into public.profiles (id, display_name)
+  values (new.id, coalesce(new.raw_user_meta_data ->> 'display_name', ''))
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+create trigger on_auth_user_created
+after insert on auth.users
+for each row execute function public.handle_new_user();
+
+create or replace function public.create_circle(circle_name text, circle_description text default '')
+returns uuid language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  new_circle_id uuid;
+  current_user_id uuid := auth.uid();
+begin
+  if current_user_id is null then
+    raise exception 'Authentication required';
+  end if;
+  if char_length(trim(circle_name)) < 2 or char_length(trim(circle_name)) > 60 then
+    raise exception 'Circle name must be between 2 and 60 characters';
+  end if;
+  if char_length(coalesce(circle_description, '')) > 300 then
+    raise exception 'Description is too long';
+  end if;
+  insert into public.circles (name, description, created_by)
+  values (trim(circle_name), coalesce(circle_description, ''), current_user_id)
+  returning id into new_circle_id;
+  insert into public.circle_members (circle_id, user_id, role)
+  values (new_circle_id, current_user_id, 'owner');
+  return new_circle_id;
+end;
+$$;
+
+create or replace function public.create_circle_invite(target_circle uuid, valid_days integer default 7, allowed_uses integer default 1)
+returns text language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  raw_token text;
+begin
+  if auth.uid() is null or not public.has_circle_role(target_circle, array['owner','admin']::public.circle_role[]) then
+    raise exception 'Not allowed';
+  end if;
+  if valid_days < 1 or valid_days > 30 or allowed_uses < 1 or allowed_uses > 25 then
+    raise exception 'Invalid invite settings';
+  end if;
+  raw_token := encode(gen_random_bytes(32), 'hex');
+  insert into public.circle_invites (circle_id, created_by, token_hash, expires_at, max_uses)
+  values (target_circle, auth.uid(), encode(digest(raw_token, 'sha256'), 'hex'),
+    now() + make_interval(days => valid_days), allowed_uses);
+  return raw_token;
+end;
+$$;
+
+create or replace function public.accept_circle_invite(raw_token text)
+returns uuid language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  invite_row public.circle_invites%rowtype;
+begin
+  if auth.uid() is null then
+    raise exception 'Authentication required';
+  end if;
+  if raw_token is null or char_length(raw_token) <> 64 then
+    raise exception 'Invalid invitation';
+  end if;
+  select * into invite_row
+  from public.circle_invites
+  where token_hash = encode(digest(raw_token, 'sha256'), 'hex')
+  for update;
+  if not found or invite_row.revoked_at is not null or invite_row.expires_at <= now()
+     or invite_row.uses >= invite_row.max_uses then
+    raise exception 'Invitation is invalid or expired';
+  end if;
+  insert into public.circle_members (circle_id, user_id, role)
+  values (invite_row.circle_id, auth.uid(), 'member')
+  on conflict (circle_id, user_id) do nothing;
+  update public.circle_invites
+  set uses = uses + 1
+  where id = invite_row.id;
+  return invite_row.circle_id;
+end;
+$$;
+
+revoke all on function public.create_circle(text, text) from public, anon;
+revoke all on function public.create_circle_invite(uuid, integer, integer) from public, anon;
+revoke all on function public.accept_circle_invite(text) from public, anon;
+grant execute on function public.create_circle(text, text) to authenticated;
+grant execute on function public.create_circle_invite(uuid, integer, integer) to authenticated;
+grant execute on function public.accept_circle_invite(text) to authenticated;
